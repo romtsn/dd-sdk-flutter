@@ -19,28 +19,31 @@ class DefaultDatadogFlagsClient
   static final Object _typeMismatch = Object();
   bool isShutdown = false;
 
+  Object? get lastLoadError => _repository.lastLoadError;
+
   @override
   final String name;
   final FlagsRepository _repository;
   final ExposureLogger _exposureLogger;
   final EvaluationAggregator _evaluationAggregator;
 
+  /// Whether [shutdown] also shuts down the exposure logger and aggregator.
+  ///
+  /// When false, the caller owns them and must shut them down.
+  final bool _ownsTelemetry;
+
   DefaultDatadogFlagsClient({
     required this.name,
     required FlagsRepository repository,
     required ExposureLogger exposureLogger,
     required EvaluationAggregator evaluationAggregator,
+    bool ownsTelemetry = true,
   }) : _repository = repository,
        _exposureLogger = exposureLogger,
-       _evaluationAggregator = evaluationAggregator;
+       _evaluationAggregator = evaluationAggregator,
+       _ownsTelemetry = ownsTelemetry;
 
-  // Runtime replacement preserves deduplication and pending telemetry uploads.
-  void inheritTelemetry(DefaultDatadogFlagsClient previous) {
-    _exposureLogger.inheritHistory(previous._exposureLogger);
-    _evaluationAggregator.inheritPendingEvaluations(
-      previous._evaluationAggregator,
-    );
-  }
+  void cancelPendingLoad() => _repository.cancelPendingLoad();
 
   @override
   DatadogFlagsClientStatus get status => _repository.status;
@@ -124,10 +127,12 @@ class DefaultDatadogFlagsClient
   Future<void> shutdown() async {
     isShutdown = true;
     await _repository.dispose();
-    await Future.wait([
-      _evaluationAggregator.shutdown(),
-      _exposureLogger.shutdown(),
-    ]);
+    if (_ownsTelemetry) {
+      await Future.wait([
+        _evaluationAggregator.shutdown(),
+        _exposureLogger.shutdown(),
+      ]);
+    }
   }
 
   @override
@@ -202,7 +207,7 @@ class DefaultDatadogFlagsClient
       _evaluationAggregator.recordEvaluation(
         flagKey: key,
         assignment: null,
-        evaluationContext: FlagsEvaluationContext.empty,
+        evaluationContext: null,
         error: FlagEvaluationError.providerNotReady.code,
       );
       return FlagDetails(
@@ -285,6 +290,10 @@ class DefaultDatadogFlagsClient
       reason: restoredFromStore ? 'CACHED' : assignment.reason,
       flagMetadata: {
         datadogAllocationKeyMetadata: assignment.allocationKey,
+        datadogDoLogMetadata: assignment.doLog,
+        datadogVariationTypeMetadata: assignment.variationType.wireName,
+        datadogInternalAllocationKeyMetadata: assignment.allocationKey,
+        datadogInternalDoLogMetadata: assignment.doLog,
         datadogSerialIdMetadata: ?assignment.serialId,
         ...assignment.features.toFlagMetadata(),
       },

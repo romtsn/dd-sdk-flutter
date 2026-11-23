@@ -32,46 +32,26 @@ class EvaluationAggregator {
   Timer? _periodicFlushTimer;
   Timer? _retryFlushTimer;
   bool _shutdownDrainActive = false;
-  EvaluationAggregator? _successor;
-  final Set<Future<void>> _inheritedUploads = {};
+  final UploadBackoff _backoff = UploadBackoff();
 
   EvaluationAggregator(this.runtime) {
     if (runtime.configuration.trackEvaluations) {
-      _periodicFlushTimer = Timer.periodic(
-        runtime.configuration.evaluationFlushInterval,
-        (_) => unawaited(flush()),
-      );
+      _schedulePeriodicFlush(runtime.configuration.evaluationFlushInterval);
     }
   }
 
-  void inheritPendingEvaluations(EvaluationAggregator previous) {
-    previous._successor = this;
-    previous._periodicFlushTimer?.cancel();
-    previous._periodicFlushTimer = null;
-    previous._retryFlushTimer?.cancel();
-    previous._retryFlushTimer = null;
-    _restore(previous._aggregations.values.toList(), reschedule: false);
-    previous._aggregations.clear();
-    for (final upload in previous._inheritedUploads) {
-      _inheritUpload(upload);
-    }
-    final activeUpload = previous._uploadInFlight;
-    if (activeUpload != null) {
-      _inheritUpload(activeUpload.then<void>((_) {}));
-    }
-  }
-
-  void _inheritUpload(Future<void> upload) {
-    // Failed batches are restored through the successor chain before settling.
-    final settled = upload.catchError((Object _) {});
-    _inheritedUploads.add(settled);
-    unawaited(settled.whenComplete(() => _inheritedUploads.remove(settled)));
+  void _schedulePeriodicFlush(Duration delay) {
+    _periodicFlushTimer?.cancel();
+    _periodicFlushTimer = Timer(delay, () {
+      _schedulePeriodicFlush(runtime.configuration.evaluationFlushInterval);
+      unawaited(flush());
+    });
   }
 
   void recordEvaluation({
     required String flagKey,
     required FlagAssignment? assignment,
-    required FlagsEvaluationContext evaluationContext,
+    required FlagsEvaluationContext? evaluationContext,
     required String? error,
   }) {
     final configuration = runtime.configuration;
@@ -105,9 +85,9 @@ class EvaluationAggregator {
       flagKey: flagKey,
       variantKey: assignment?.variationKey,
       allocationKey: assignment?.allocationKey,
-      targetingKey: evaluationContext.targetingKey,
+      targetingKey: evaluationContext?.targetingKey ?? '',
       error: error,
-      attributes: evaluationContext.attributes,
+      attributes: evaluationContext?.attributes ?? const {},
       features: features,
       firstEvaluation: now,
       lastEvaluation: now,
@@ -149,12 +129,7 @@ class EvaluationAggregator {
     _shutdownDrainActive = true;
     try {
       final activeUpload = _uploadInFlight;
-      var activeSucceeded = true;
-      await Future.wait([
-        ..._inheritedUploads,
-        if (activeUpload != null)
-          activeUpload.then<void>((succeeded) => activeSucceeded = succeeded),
-      ]);
+      final activeSucceeded = await activeUpload ?? true;
       if (!activeSucceeded) return;
       await _uploadPendingEvaluations(rescheduleOnFailure: false);
     } finally {
@@ -165,6 +140,10 @@ class EvaluationAggregator {
   Future<void> _flushPendingEvaluations({
     required bool rescheduleOnFailure,
   }) async {
+    if (_backoff.remaining > Duration.zero) {
+      _scheduleRetryFlush(_backoff.remaining);
+      return;
+    }
     if (_uploadInFlight != null) {
       if (rescheduleOnFailure) {
         _scheduleRetryFlush();
@@ -219,13 +198,17 @@ class EvaluationAggregator {
           .timeout(uploadTimeout);
       if (response.statusCode < 200 || response.statusCode >= 300) {
         if (shouldRetryFlagsUpload(response.statusCode)) {
+          _backoff.failed();
           _restore(evaluations, reschedule: rescheduleOnFailure);
           return false;
         }
+        _backoff.reset();
         return true;
       }
+      _backoff.reset();
       return true;
     } catch (_) {
+      _backoff.failed();
       _restore(evaluations, reschedule: rescheduleOnFailure);
       return false;
     }
@@ -239,11 +222,6 @@ class EvaluationAggregator {
     List<_AggregatedEvaluation> evaluations, {
     required bool reschedule,
   }) {
-    final successor = _successor;
-    if (successor != null) {
-      successor._restore(evaluations, reschedule: true);
-      return;
-    }
     for (final evaluation in evaluations) {
       final existing = _aggregations[evaluation.aggregationKey];
       if (existing == null) {
@@ -307,12 +285,17 @@ class EvaluationAggregator {
     });
   }
 
-  void _scheduleRetryFlush() {
+  void _scheduleRetryFlush([Duration? remaining]) {
+    final delay =
+        remaining ??
+        (_backoff.remaining > Duration.zero
+            ? _backoff.remaining
+            : _evaluationFlushRetryDelay);
     if (_retryFlushTimer != null) {
       return;
     }
 
-    _retryFlushTimer = Timer(_evaluationFlushRetryDelay, () {
+    _retryFlushTimer = Timer(delay, () {
       _retryFlushTimer = null;
       unawaited(_flushPendingEvaluations(rescheduleOnFailure: true));
     });
@@ -323,7 +306,7 @@ String _aggregationKey({
   required String flagKey,
   required String? allocationKey,
   required String? variantKey,
-  required FlagsEvaluationContext evaluationContext,
+  required FlagsEvaluationContext? evaluationContext,
   required String? error,
   required Map<String, Object> features,
 }) {
@@ -331,9 +314,9 @@ String _aggregationKey({
     'flagKey': flagKey,
     'variantKey': variantKey,
     'allocationKey': allocationKey,
-    'targetingKey': evaluationContext.targetingKey,
+    'targetingKey': evaluationContext?.targetingKey ?? '',
     'error': error,
-    'context': _sortedJson(evaluationContext.attributes),
+    'context': _sortedJson(evaluationContext?.attributes ?? const {}),
     if (features.isNotEmpty) 'features': _sortedJson(features),
   });
 }
@@ -343,7 +326,7 @@ class _AggregatedEvaluation {
   final String flagKey;
   final String? variantKey;
   final String? allocationKey;
-  final String? targetingKey;
+  final String targetingKey;
   final String? error;
   final Map<String, Object?> attributes;
   final Map<String, Object> features;
